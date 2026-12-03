@@ -5,7 +5,7 @@ export type Janela = { kind: string; resetsAt: number; pts: Amostra[] }
 // Horas (início de cada hora, em ms) em que houve uso do Claude Code, e quando o registro começou
 export type Perfil = { desde: number; ultima: number; horas: number[] }
 
-export type OrigemRitmo = 'recente' | 'janela' | 'anterior'
+export type OrigemRitmo = 'recente' | 'janela' | 'misto' | 'anterior'
 
 export type Previsao = {
   kind: string
@@ -14,6 +14,11 @@ export type Previsao = {
   // Pontos percentuais por hora de uso, não por hora de relógio
   ritmoPorHora: number | null
   origem: OrigemRitmo | null
+  // Só desta janela (uso dividido pelas horas de uso), para entrar no histórico das próximas
+  ritmoJanela: number | null
+  horasJanela: number
+  // A previsão desconta as horas fora do horário habitual só quando o uso tem padrão claro de dias e horas
+  padrao: boolean
   // Horas de uso esperadas daqui até a renovação, pelo horário aprendido
   horasRestantes: number
   esgotaEm: number | null
@@ -43,6 +48,8 @@ const RECENTE_MS = 45 * MINUTO
 const SPAN_MINIMO_MS = 10 * MINUTO
 // Uso nos últimos 30 minutos: a hora corrente conta como hora de uso
 const ATIVO_MS = 30 * MINUTO
+// Quanto o ritmo das semanas anteriores vale, em horas de uso, ao lado do ritmo medido nesta semana
+const PESO_HISTORICO_HORAS = 15
 
 // Previsão acima disso na renovação, mesmo sem acabar, já merece atenção
 const PERTO_DO_LIMITE = 90
@@ -123,12 +130,9 @@ export function registrarAtividade(perfil: Perfil | undefined, agora: number): P
   return { desde: base.desde, ultima: agora, horas: horas.filter(h => agora - h <= RETENCAO) }
 }
 
-// Sem histórico, supõe dias úteis das 8h às 18h; fora disso, um uso eventual
-function pesoPadrao(ms: number): number {
-  const d = new Date(ms)
-  const dia = d.getDay()
-  const h = d.getHours()
-  return dia >= 1 && dia <= 5 && h >= 8 && h < 18 ? 0.9 : 0.03
+function diaUtil(ms: number): boolean {
+  const dia = new Date(ms).getDay()
+  return dia >= 1 && dia <= 5
 }
 
 function faixaSemanal(ms: number): number {
@@ -136,24 +140,88 @@ function faixaSemanal(ms: number): number {
   return d.getDay() * 24 + d.getHours()
 }
 
-// Chance de uso em cada hora da semana: o que o perfil observou, misturado ao padrão até haver 3 semanas de registro
+// Sem padrão claro, a mesma chance em toda hora (dia, noite e fim de semana), igual à parte das horas desde o início do
+// registro em que houve uso: a previsão fica pelo tempo corrido. Qualquer valor fixo daria o mesmo resultado sem perfil;
+// com perfil, ele precisa ser essa parte, porque o ritmo é medido só nas horas registradas
+function criarPesoUniforme(perfil: Perfil | undefined, agora: number): (ms: number) => number {
+  if (!perfil) return () => 1
+  const inicio = Math.max(perfil.desde, agora - RETENCAO)
+  const chance = Math.min(1, Math.max(0.02, perfil.horas.length / Math.max(1, (agora - inicio) / HORA)))
+  return () => chance
+}
+
+// Critério conservador: na dúvida, a previsão fica pelo tempo corrido. Padrão claro exige pelo menos 3 semanas
+// completas de uso
+const MINIMO_SEMANAS_PADRAO = 3
+// e que esta parte das horas de uso caia no horário habitual (horas da semana com chance de uso de 50% ou mais)
+const COBERTURA_PADRAO = 0.85
+// Mesmo com padrão claro, a hora fora do horário habitual guarda um uso eventual
+const PESO_FORA_DO_HABITUAL = 0.05
+// Peso da hora da semana exata (quarta às 10h) contra o da mesma hora em qualquer dia útil; o segundo amortece um
+// feriado ou uma falta isolada
+const PESO_FAIXA_EXATA = 0.7
+
+// Chance de uso em cada hora da semana. Só com padrão claro de dias e horas (ex.: dias úteis das 8h às 18h) a noite e o
+// fim de semana saem da conta; uso espalhado, como de quem trabalha em horário livre ou usa a conta pessoal, fica pelo
+// tempo corrido. Entram só as semanas completas em que a conta foi usada: semana de férias não conta
 export function criarPesos(perfil: Perfil | undefined, agora: number): (ms: number) => number {
-  if (!perfil) return pesoPadrao
-  const semanas = Math.min(5, Math.max(0, (agora - perfil.desde) / SEMANA))
-  const confianca = Math.min(1, semanas / 3)
-  if (confianca === 0) return pesoPadrao
-  const semanasPorFaixa = new Map<number, Set<number>>()
-  for (const h of perfil.horas) {
-    const faixa = faixaSemanal(h)
-    const lista = semanasPorFaixa.get(faixa) ?? new Set<number>()
-    lista.add(Math.floor((h - perfil.desde) / SEMANA))
-    semanasPorFaixa.set(faixa, lista)
+  return pesosAprendidos(perfil, agora) ?? criarPesoUniforme(perfil, agora)
+}
+
+// null quando o uso não tem padrão claro
+function pesosAprendidos(perfil: Perfil | undefined, agora: number): ((ms: number) => number) | null {
+  if (!perfil) return null
+  const semanaDe = (ms: number): number => Math.floor((ms - perfil.desde) / SEMANA)
+  // Semana completa e ainda inteira no registro (as horas guardadas cobrem só os últimos 35 dias)
+  const completa = (s: number): boolean =>
+    perfil.desde + (s + 1) * SEMANA <= agora && perfil.desde + s * SEMANA >= agora - RETENCAO
+  const horas = perfil.horas.filter(h => completa(semanaDe(h)))
+  const semanasAtivas = new Set(horas.map(semanaDe)).size
+  if (semanasAtivas < MINIMO_SEMANAS_PADRAO) return null
+  const porFaixa = new Map<number, number>()
+  const porHoraUtil = new Map<number, number>()
+  for (const h of horas) {
+    porFaixa.set(faixaSemanal(h), (porFaixa.get(faixaSemanal(h)) ?? 0) + 1)
+    if (diaUtil(h)) porHoraUtil.set(new Date(h).getHours(), (porHoraUtil.get(new Date(h).getHours()) ?? 0) + 1)
   }
-  const total = Math.max(1, Math.ceil(semanas))
-  return ms => {
-    const observado = Math.min(1, (semanasPorFaixa.get(faixaSemanal(ms))?.size ?? 0) / total)
-    return Math.max(0.02, confianca * observado + (1 - confianca) * pesoPadrao(ms))
+  const observado = (ms: number): number => {
+    const exata = (porFaixa.get(faixaSemanal(ms)) ?? 0) / semanasAtivas
+    // Sábado e domingo costumam ter usos diferentes entre si: lá vale só a hora exata
+    if (!diaUtil(ms)) return Math.min(1, exata)
+    const mesmaHora = (porHoraUtil.get(new Date(ms).getHours()) ?? 0) / (semanasAtivas * 5)
+    return Math.min(1, PESO_FAIXA_EXATA * exata + (1 - PESO_FAIXA_EXATA) * mesmaHora)
   }
+  const noHabitual = horas.filter(h => observado(h) >= 0.5).length
+  if (noHabitual / horas.length < COBERTURA_PADRAO) return null
+  return ms => Math.max(PESO_FORA_DO_HABITUAL, observado(ms))
+}
+
+// Histórico do ritmo das janelas que já fecharam: uso somado e horas de uso somadas, com as janelas antigas valendo
+// a metade a cada janela nova. Dividir a soma do uso pela soma das horas dá a média ponderada pelas horas
+export type Historico = { pct: number; horas: number }
+
+export type RitmoSalvo = {
+  resetsAt: number
+  pct?: number
+  horas?: number
+  hist?: Historico
+  // Formato até a versão 0.5.5: só o ritmo da última janela
+  ritmo?: number
+}
+
+const DECAIMENTO_HISTORICO = 0.5
+
+// Quando a janela salva já fechou, ela entra no histórico; enquanto é a mesma janela, o histórico fica como está
+export function acumularHistorico(salvo: RitmoSalvo | undefined, resetsAt: number): Historico {
+  const hist = salvo?.hist ?? { pct: 0, horas: 0 }
+  if (!salvo || Math.abs(salvo.resetsAt - resetsAt) <= 5 * MINUTO) return hist
+  const pct = salvo.horas !== undefined ? (salvo.pct ?? 0) : (salvo.ritmo ?? 0)
+  const horas = salvo.horas ?? (salvo.ritmo !== undefined ? 1 : 0)
+  return { pct: hist.pct * DECAIMENTO_HISTORICO + pct, horas: hist.horas * DECAIMENTO_HISTORICO + horas }
+}
+
+export function ritmoHistorico(hist: Historico): number | undefined {
+  return hist.horas >= 1 ? hist.pct / hist.horas : undefined
 }
 
 // Horas de uso já passadas entre ini e fim: o que o perfil registrou e, antes do registro começar, o padrão
@@ -186,6 +254,9 @@ export function prever(
     resetsAt,
     ritmoPorHora: null,
     origem: null,
+    ritmoJanela: null,
+    horasJanela: 0,
+    padrao: false,
     horasRestantes: 0,
     // Limite já esgotado conta como risco mesmo sem ritmo medido
     esgotaEm: pct >= 100 ? agora : null,
@@ -193,7 +264,10 @@ export function prever(
   }
   const duracao = duracaoDe(kind)
   if (duracao === undefined) return base
-  const pesos = criarPesos(perfil, agora)
+  const aprendidos = pesosAprendidos(perfil, agora)
+  const pesos = aprendidos ?? criarPesoUniforme(perfil, agora)
+  const horasJanela = horasUsadas(resetsAt - duracao, agora, perfil, pesos)
+  const ritmoJanela = horasJanela >= minimoHorasUso(duracao) ? pct / horasJanela : null
   let ritmo: number | null = null
   let origem: OrigemRitmo | null = null
   if (duracao !== SEMANA) {
@@ -205,14 +279,17 @@ export function prever(
       origem = 'recente'
     }
   }
-  if (ritmo === null) {
-    const usadas = horasUsadas(resetsAt - duracao, agora, perfil, pesos)
-    if (usadas >= minimoHorasUso(duracao)) {
-      ritmo = pct / usadas
-      origem = 'janela'
+  if (ritmo === null && ritmoJanela !== null) {
+    ritmo = ritmoJanela
+    origem = 'janela'
+    // Na semana, um ou dois dias pesados não dizem o ritmo da semana inteira: a média desta janela entra junto com
+    // a das anteriores, valendo PESO_HISTORICO_HORAS de uso, e passa a pesar mais conforme a semana avança
+    if (duracao === SEMANA && ritmoAnterior !== undefined) {
+      ritmo = (pct + PESO_HISTORICO_HORAS * ritmoAnterior) / (horasJanela + PESO_HISTORICO_HORAS)
+      origem = 'misto'
     }
   }
-  // Janela recém-começada: o ritmo da janela anterior é a melhor estimativa que existe
+  // Janela recém-começada: o ritmo das janelas anteriores é a melhor estimativa que existe
   if (ritmo === null && ritmoAnterior !== undefined) {
     ritmo = ritmoAnterior
     origem = 'anterior'
@@ -234,7 +311,17 @@ export function prever(
     horasRestantes += peso * fracao
     t = fimTrecho
   }
-  return { ...base, ritmoPorHora: ritmo, origem, horasRestantes, esgotaEm, pctNaRenovacao: Math.min(999, p) }
+  return {
+    ...base,
+    ritmoPorHora: ritmo,
+    origem,
+    ritmoJanela,
+    horasJanela,
+    padrao: aprendidos !== null,
+    horasRestantes,
+    esgotaEm,
+    pctNaRenovacao: Math.min(999, p),
+  }
 }
 
 // Acabar exatamente na renovação ou depois conta como dentro do limite
@@ -384,6 +471,18 @@ function ordem(kind: string): number {
   return 2
 }
 
+// Os limites de 5 horas e semanal travam qualquer uso até renovar; o semanal de um modelo trava só aquele modelo
+function travaTudo(kind: string): boolean {
+  return kind === 'five_hour' || kind === 'seven_day'
+}
+
+// Com o de 5 horas ou o semanal esgotado não há uso até ele renovar, e a previsão dos outros não diz nada nesse
+// intervalo: ficam só os esgotados
+export function relevantes(previsoes: readonly Previsao[]): Previsao[] {
+  const esgotados = previsoes.filter(p => p.pct >= 100)
+  return esgotados.some(p => travaTudo(p.kind)) ? esgotados : [...previsoes]
+}
+
 // Só os limites que vão esgotar antes de renovar; sem nenhum, a linha diz que está tudo dentro dos limites
 export function textoStatus(
   previsoes: readonly Previsao[],
@@ -392,7 +491,9 @@ export function textoStatus(
   idioma: Idioma = 'pt-BR',
 ): string | undefined {
   if (!previsoes.length) return undefined
-  const risco = [...previsoes].filter(vaiEsgotar).sort((a, b) => ordem(a.kind) - ordem(b.kind))
+  const risco = relevantes(previsoes)
+    .filter(vaiEsgotar)
+    .sort((a, b) => ordem(a.kind) - ordem(b.kind))
   if (!risco.length) return dentroDosLimites(idioma)
   const partes = risco.map(
     p => `${nomeLimite(p.kind, idioma)}: ${situacaoPainel(p, agora, f, idioma)} (${renovaPainel(p.resetsAt, agora, p.kind, f, idioma)})`,
@@ -427,12 +528,14 @@ const TEXTO_ORIGEM: Record<Idioma, Record<OrigemRitmo, string>> = {
   'pt-BR': {
     recente: 'medido nos últimos 45 minutos',
     janela: 'média das horas em que você usou nesta janela',
-    anterior: 'da janela anterior, porque esta começou há pouco',
+    misto: 'média das horas de uso desta semana, junto com a das semanas anteriores',
+    anterior: 'média das janelas anteriores, porque esta começou há pouco',
   },
   en: {
     recente: 'measured over the last 45 minutes',
     janela: 'average of the hours you used in this window',
-    anterior: 'from the previous window, since this one just started',
+    misto: "average of this week's hours of use, combined with previous weeks",
+    anterior: 'average of the previous windows, since this one just started',
   },
 }
 
@@ -457,10 +560,12 @@ export function textoDetalhe(p: Previsao, agora: number, f: FormatoHora = FORMAT
   const origem = p.origem ? ` (${TEXTO_ORIGEM[idioma][p.origem]})` : ''
   if (ingles) {
     linhas.push(`Pace: ${d(p.ritmoPorHora)}% per hour of use${origem}.`)
-    linhas.push(`About ${d(p.horasRestantes)} hours of use until the reset, based on your schedule.`)
+    const base = p.padrao ? 'based on your usual schedule' : 'at your average usage, without leaving out nights and weekends'
+    linhas.push(`About ${d(p.horasRestantes)} hours of use until the reset, ${base}.`)
   } else {
     linhas.push(`Ritmo: ${d(p.ritmoPorHora)}% por hora de uso${origem}.`)
-    linhas.push(`Até a renovação, devem ser cerca de ${d(p.horasRestantes)} horas de uso, pelo seu horário.`)
+    const base = p.padrao ? 'pelo seu horário habitual' : 'na média do seu uso, sem descontar noites e fins de semana'
+    linhas.push(`Até a renovação, devem ser cerca de ${d(p.horasRestantes)} horas de uso, ${base}.`)
   }
   const naRenovacao = Math.round(p.pctNaRenovacao ?? p.pct)
   const maximo = ritmoMaximo(p)

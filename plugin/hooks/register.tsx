@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 import {
+  acumularHistorico,
   duracaoDe,
   eDentroDosLimites,
   type FormatoHora,
@@ -16,6 +17,9 @@ import {
   prever,
   registrarAmostra,
   registrarAtividade,
+  relevantes,
+  type RitmoSalvo,
+  ritmoHistorico,
   textoAviso,
   textoDetalhe,
   textoStatus,
@@ -23,7 +27,6 @@ import {
 } from './previsao'
 
 type Aviso = { resetsAt: number; nivel: number }
-type RitmoSalvo = { resetsAt: number; ritmo: number }
 type Config = { abrirPainel: boolean; idioma: Idioma }
 
 const PAINEL = 'uso'
@@ -93,23 +96,26 @@ async function atualizar(
     )
     await $.store.set(chave, janela)
     const chaveRitmo = `ritmo:${limite.kind}`
-    const salvo = (await $.store.get(chaveRitmo)) as RitmoSalvo | undefined
-    const anterior = salvo !== undefined && salvo.resetsAt !== resetsAt ? salvo.ritmo : undefined
-    const previsao = prever(limite.kind, limite.percentUsed, resetsAt, agora, janela.pts, perfil, anterior)
+    const hist = acumularHistorico((await $.store.get(chaveRitmo)) as RitmoSalvo | undefined, resetsAt)
+    const previsao = prever(limite.kind, limite.percentUsed, resetsAt, agora, janela.pts, perfil, ritmoHistorico(hist))
     previsoes.push(previsao)
-    // Guarda o ritmo medido nesta janela para servir de estimativa no começo da próxima
-    if (previsao.ritmoPorHora !== null && previsao.origem === 'janela') {
-      await $.store.set(chaveRitmo, { resetsAt, ritmo: previsao.ritmoPorHora })
+    // Guarda o uso e as horas de uso desta janela, que entram no histórico quando ela fechar
+    if (previsao.ritmoJanela !== null) {
+      const salvo: RitmoSalvo = { resetsAt, pct: limite.percentUsed, horas: previsao.horasJanela, hist }
+      await $.store.set(chaveRitmo, salvo)
     }
-    const nivel = nivelRisco(previsao, agora)
-    if (avisar && nivel > 0) {
+  }
+  if (avisar) {
+    for (const previsao of relevantes(previsoes)) {
+      const nivel = nivelRisco(previsao, agora)
+      if (nivel === 0) continue
       // Um aviso por nível em cada janela, guardado entre sessões, para não repetir a cada resposta
-      const chaveAviso = `aviso:${limite.kind}`
+      const chaveAviso = `aviso:${previsao.kind}`
       const aviso = (await $.store.get(chaveAviso)) as Aviso | undefined
-      const jaAvisou = aviso !== undefined && aviso.resetsAt === resetsAt && aviso.nivel >= nivel
+      const jaAvisou = aviso !== undefined && aviso.resetsAt === previsao.resetsAt && aviso.nivel >= nivel
       if (!jaAvisou) {
         $.ui.toast(textoAviso(previsao, agora, formato, idioma), { timeoutMs: 12_000 })
-        await $.store.set(chaveAviso, { resetsAt, nivel })
+        await $.store.set(chaveAviso, { resetsAt: previsao.resetsAt, nivel })
       }
     }
   }
