@@ -2,7 +2,7 @@
   "name": "tokenometro",
   "displayName": "Tokenômetro",
   "description": "Saiba se, no seu ritmo, os tokens do Claude Code vão acabar antes de o limite renovar.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "lucasatz",
   "license": "MIT",
   "repository": {

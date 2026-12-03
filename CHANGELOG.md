@@ -1,5 +1,12 @@
 # Alterações
 
+## 0.1.4
+
+- Com o limite de 5 horas ou o semanal esgotado, a linha mostra só ele: até renovar não há uso, e a previsão dos outros não diria nada. O limite semanal de um modelo, como o do Fable, trava só aquele modelo e não esconde os outros.
+- Noites e fins de semana só saem da conta quando o seu uso tem um padrão claro de dias e horas, como de segunda a sexta das 8h às 18h, aprendido em pelo menos 3 semanas completas de uso. Sem padrão claro, como em uso pessoal ou sem expediente fixo, a previsão conta o tempo corrido até a renovação. Antes, a extensão supunha dias úteis das 8h às 18h para todo mundo.
+- No limite semanal, o ritmo desta semana entra junto com a média das semanas anteriores. Um ou dois dias pesados no começo da semana não fazem mais a previsão acusar um fim que não acontece.
+- O `/limite` diz se a previsão usa o seu horário habitual ou o tempo corrido.
+
 ## 0.1.3
 
 - Linha da previsão toda em português: `⚠ 5h: irá esgotar 15:22 (renova 17:00)` e `⚠ 7 dias: irá esgotar qui, 19/11 às 15:00 (renova sex, 20/11 às 00:00)`, com a hora em 24 horas.

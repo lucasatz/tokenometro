@@ -41,16 +41,18 @@ Digite `/limite` no Claude Code para ver o detalhe na conversa: quanto já foi u
 | Segunda de manhã, uso normal | `Uso de tokens dentro dos limites` | Nada. Siga trabalhando. |
 | Refatoração pesada: o limite de 5 horas sobe rápido | `⚠ 5h: irá esgotar 11:40 (renova 13:10)` | Deixe as tarefas pesadas para depois das 13:10 ou use sessões mais curtas até lá. |
 | Quarta-feira, a semana já foi intensa | `⚠ 7 dias: irá esgotar qui, 19/11 às 15:00 (…)` | Distribua o uso: dias mais leves agora, prioridade para o que é urgente. |
-| Sexta à tarde, com bastante uso na semana, mas você não trabalha no fim de semana | `Uso de tokens dentro dos limites` | Nada. O fim de semana em que você não usa não entra na conta. |
-| Segunda de manhã, a semana do limite acabou de renovar | Previsão já disponível | A previsão usa o ritmo da semana anterior até ter dados da semana nova. |
+| Sexta à tarde, com bastante uso na semana, e você trabalha de segunda a sexta há algumas semanas | `Uso de tokens dentro dos limites` | Nada. O fim de semana, em que você não usa, não entra na conta. |
+| Segunda de manhã, a semana do limite acabou de renovar | Previsão já disponível | A previsão usa o ritmo das semanas anteriores até ter dados da semana nova. |
+| O limite semanal esgotou | `⚠ 7 dias: esgotado (renova amanhã às 00:00)` | Só ele aparece: até renovar não há uso, e a previsão do limite de 5 horas não diria nada. |
 | Você reabriu o VS Code | A última previsão continua na tela | Ela se atualiza com a próxima resposta do Claude Code. |
 
 ## Como a previsão é calculada
 
 - **Percentual oficial:** o quanto você já usou de cada limite vem do próprio Claude Code, que recebe esse número a cada resposta.
-- **Ritmo por hora de uso:** a extensão aprende em que horas você costuma trabalhar. No começo, supõe dias úteis das 8h às 18h. Noites e fins de semana em que você não usa não contam, então o horário previsto cai dentro do seu expediente.
+- **Ritmo por hora de uso:** a extensão registra em que dias e horas você usa o Claude Code. Quando o uso tem um padrão claro, como de segunda a sexta das 8h às 18h, as noites e os fins de semana em que você não usa deixam de contar, e o horário previsto cai dentro do seu expediente.
+- **Sem padrão claro, conta o tempo corrido:** o padrão só vale depois de pelo menos 3 semanas completas de uso e com quase todas as horas dentro do horário de costume. Até lá, ou se você usa em horários variados (de noite, no fim de semana, sem expediente fixo), a previsão conta todas as horas até a renovação. Semana de férias, sem uso, não entra nessa conta.
 - **Limite de 5 horas:** vale o ritmo dos últimos 45 minutos, que reage quando você acelera ou para.
-- **Limite semanal:** vale a média das horas de uso desde o começo da semana do limite.
+- **Limite semanal:** vale a média das horas de uso desde o começo da semana do limite, junto com a média das semanas anteriores. Assim, um ou dois dias pesados no começo da semana não fazem a previsão acusar um fim que não vai acontecer, e a semana atual passa a pesar mais conforme avança.
 - **Hora e fuso:** o fuso segue a configuração `timeZone` do Claude Code. Em português, a hora sai em 24 horas, ou em 12 horas se o `timeFormat` dele estiver em `12-hour`; em inglês, segue o painel de uso do Claude Code.
 
 ## Instalação
